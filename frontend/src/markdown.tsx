@@ -1,5 +1,5 @@
 import { Check, Copy, Square as SquareIcon, SquareCheck } from "lucide-react"
-import { createContext, useContext, useEffect, useMemo, useState, type ReactNode } from "react"
+import { createContext, memo, useContext, useEffect, useMemo, useState, type ReactNode } from "react"
 import { marked, type Token, type Tokens } from "marked"
 import { WorkCard } from "./WorkCard"
 import { t } from "./i18n"
@@ -48,9 +48,71 @@ export const OutputLink = createContext<
   ((path: string, label: ReactNode) => ReactNode) | null
 >(null)
 
-export function Markdown({ text }: { text: string }) {
+export function Markdown({ text, streaming = false }: { text: string; streaming?: boolean }) {
+  // For long streaming replies, freeze already-closed top-level blocks into
+  // memoised chunks so each incoming frame only re-lexes the active tail block.
+  // Once finished (`streaming = false`), the full string is lexed once as one
+  // document so reference links and cross-block constructs resolve normally.
+  const chunks = useMemo(
+    () => (streaming && text.length > 800 ? splitStreamingChunks(text) : null),
+    [text, streaming],
+  )
+  if (chunks && chunks.length > 1) {
+    return (
+      <div className="md">
+        {chunks.map((chunk, i) => (
+          <MarkdownChunk key={i} text={chunk} />
+        ))}
+      </div>
+    )
+  }
+  return (
+    <div className="md">
+      <MarkdownChunk text={text} />
+    </div>
+  )
+}
+
+const MarkdownChunk = memo(function MarkdownChunk({ text }: { text: string }) {
   const tokens = useMemo(() => marked.lexer(text, { gfm: true }), [text])
-  return <div className="md">{blocks(tokens)}</div>
+  return <>{blocks(tokens)}</>
+})
+
+// Split markdown at safe blank-line boundaries outside fenced code blocks.
+// Skips splits where the next paragraph continues a list, quote, table, or
+// indented block so partial rendering stays visually seamless.
+function splitStreamingChunks(text: string): string[] {
+  const lines = text.split("\n")
+  const chunks: string[] = []
+  let buf: string[] = []
+  let fence: string | null = null
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]
+    const trimmed = line.trimStart()
+    const fenceMatch = trimmed.match(/^(`{3,}|~{3,})/)
+    if (fenceMatch) {
+      const mark = fenceMatch[1][0]
+      if (fence === null) fence = mark
+      else if (fence === mark) fence = null
+    }
+    buf.push(line)
+
+    if (
+      fence === null &&
+      line === "" &&
+      buf.length > 1 &&
+      i + 1 < lines.length &&
+      lines[i + 1] !== "" &&
+      !/^(\s|[-*+>]|\d+[.)]|\|)/.test(lines[i + 1])
+    ) {
+      chunks.push(buf.join("\n"))
+      buf = []
+    }
+  }
+
+  if (buf.length > 0) chunks.push(buf.join("\n"))
+  return chunks
 }
 
 function blocks(tokens: Token[]): ReactNode[] {

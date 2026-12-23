@@ -189,14 +189,8 @@ defmodule Loom.Agent.Store do
   care — a torn final line is simply dropped on read.
   """
   def write_meta(id, meta) do
-    dir = session_dir(id)
-    File.mkdir_p!(dir)
-    path = Path.join(dir, @meta_file)
-    tmp = path <> ".tmp"
-
-    File.write!(tmp, Jason.encode_to_iodata!(meta))
-    File.rename!(tmp, path)
-    :ok
+    path = Path.join(session_dir(id), @meta_file)
+    Loom.AtomicFile.write!(path, Jason.encode_to_iodata!(meta))
   end
 
   @doc """
@@ -319,17 +313,95 @@ defmodule Loom.Agent.Store do
   model-supplied keys, which must stay strings and would otherwise raise the
   moment the model used a name no atom exists for.
   """
+  @tail_chunk 65_536
+
+  def read_events(_id, limit) when limit <= 0, do: []
+
   def read_events(id, limit) do
     Path.join(session_dir(id), @events_file)
-    |> read_jsonl([])
-    |> Enum.reverse()
-    |> Enum.take(limit)
-    |> Enum.flat_map(fn raw ->
-      case decode_event(raw) do
-        {:ok, event} -> [event]
-        :error -> []
-      end
-    end)
+    |> read_tail_events(limit)
+  end
+
+  defp read_tail_events(path, limit) do
+    case :file.open(path, [:read, :raw, :binary]) do
+      {:ok, fd} ->
+        try do
+          case :file.position(fd, {:eof, 0}) do
+            {:ok, size} when size > 0 ->
+              read_chunks_backwards(fd, size, "", limit, []) |> Enum.reverse()
+
+            _ ->
+              []
+          end
+        after
+          :file.close(fd)
+        end
+
+      {:error, :enoent} ->
+        []
+
+      {:error, reason} ->
+        Logger.warning("Loom.Agent.Store cannot read #{path}: #{inspect(reason)}")
+        []
+    end
+  end
+
+  # Reads 64 KB chunks from the end of the file so restoring a long session
+  # only touches the tail needed to satisfy `limit` valid events.
+  defp read_chunks_backwards(_fd, 0, carry, limit, acc) do
+    if carry == "" or limit <= 0 do
+      acc
+    else
+      {acc, _rem} = decode_lines([carry], limit, acc)
+      acc
+    end
+  end
+
+  defp read_chunks_backwards(_fd, _pos, _carry, 0, acc), do: acc
+
+  defp read_chunks_backwards(fd, pos, carry, remaining, acc) do
+    start = max(0, pos - @tail_chunk)
+    len = pos - start
+
+    case :file.pread(fd, start, len) do
+      {:ok, chunk} ->
+        data = chunk <> carry
+
+        {next_carry, complete} =
+          if start > 0 do
+            [head | rest] = :binary.split(data, "\n", [:global])
+            {head, rest}
+          else
+            {"", :binary.split(data, "\n", [:global])}
+          end
+
+        {acc, remaining} = decode_lines(Enum.reverse(complete), remaining, acc)
+
+        if remaining == 0 do
+          acc
+        else
+          read_chunks_backwards(fd, start, next_carry, remaining, acc)
+        end
+
+      _ ->
+        acc
+    end
+  end
+
+  defp decode_lines(_lines, 0, acc), do: {acc, 0}
+  defp decode_lines([], remaining, acc), do: {acc, remaining}
+
+  defp decode_lines(["" | rest], remaining, acc), do: decode_lines(rest, remaining, acc)
+
+  defp decode_lines([line | rest], remaining, acc) do
+    with {:ok, raw} <- Jason.decode(line),
+         {:ok, event} <- decode_event(raw) do
+      decode_lines(rest, remaining - 1, [event | acc])
+    else
+      _ ->
+        # A torn trailing line from a crash mid-append (or unrecognised entry).
+        decode_lines(rest, remaining, acc)
+    end
   end
 
   defp decode_event(%{"seq" => seq, "at" => at, "kind" => kind, "payload" => payload})
@@ -355,31 +427,5 @@ defmodule Loom.Agent.Store do
     String.to_existing_atom(string)
   rescue
     ArgumentError -> string
-  end
-
-  defp read_jsonl(path, opts) do
-    case File.read(path) do
-      {:ok, body} ->
-        body
-        |> String.split("\n", trim: true)
-        |> Enum.flat_map(fn line ->
-          case Jason.decode(line, opts) do
-            {:ok, term} ->
-              [term]
-
-            {:error, _} ->
-              # A torn trailing line from a crash mid-append. Dropping it is the
-              # whole reason an append-only log needs no recovery procedure.
-              []
-          end
-        end)
-
-      {:error, :enoent} ->
-        []
-
-      {:error, reason} ->
-        Logger.warning("Loom.Agent.Store cannot read #{path}: #{inspect(reason)}")
-        []
-    end
   end
 end

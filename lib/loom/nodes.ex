@@ -765,30 +765,35 @@ defmodule Loom.Nodes do
   defp loopback(ip), do: "[#{ip |> :inet.ntoa() |> to_string()}]"
 
   defp load(path) do
-    case File.read(path) do
-      {:ok, body} ->
-        case Jason.decode(body) do
-          {:ok, %{"nodes" => nodes} = file} when is_list(nodes) ->
-            nodes =
-              for node <- nodes do
-                Map.new(@persisted, fn key -> {key, node[Atom.to_string(key)]} end)
-              end
+    case Loom.AtomicFile.read_with_backup(path, fn body ->
+           with {:ok, %{"nodes" => nodes} = file} when is_list(nodes) <- Jason.decode(body) do
+             nodes =
+               for node <- nodes do
+                 Map.new(@persisted, fn key -> {key, node[Atom.to_string(key)]} end)
+               end
 
-            wipes =
-              for {hash, %{"name" => name, "at" => at}} <- file["wipes"] || %{},
-                  into: %{},
-                  do: {hash, %{name: name, at: at}}
+             wipes =
+               for {hash, %{"name" => name, "at" => at}} <- file["wipes"] || %{},
+                   into: %{},
+                   do: {hash, %{name: name, at: at}}
 
-            {nodes, wipes}
-
-          _ ->
-            aside = "#{path}.bad-#{System.os_time(:second)}"
-            File.rename(path, aside)
-            Logger.error("Loom.Nodes cannot read #{path}; moved it to #{aside}")
-            {[], %{}}
-        end
+             {:ok, {nodes, wipes}}
+           else
+             _ -> :error
+           end
+         end) do
+      {:ok, loaded} ->
+        loaded
 
       {:error, :enoent} ->
+        {[], %{}}
+
+      {:error, {:corrupt, aside}} ->
+        Logger.error("Loom.Nodes cannot read #{path}; moved it to #{aside}")
+        {[], %{}}
+
+      {:error, reason} ->
+        Logger.error("Loom.Nodes cannot read #{path}: #{inspect(reason)}")
         {[], %{}}
     end
   end
@@ -800,11 +805,13 @@ defmodule Loom.Nodes do
       |> Enum.sort_by(& &1.created_at)
       |> Enum.map(&Map.take(&1, @persisted))
 
-    File.mkdir_p!(Path.dirname(state.path))
-    tmp = state.path <> ".tmp"
-    File.write!(tmp, Jason.encode_to_iodata!(%{nodes: nodes, wipes: state.wipes}, pretty: true))
-    File.chmod!(tmp, 0o600)
-    File.rename!(tmp, state.path)
+    Loom.AtomicFile.write!(
+      state.path,
+      Jason.encode_to_iodata!(%{nodes: nodes, wipes: state.wipes}, pretty: true),
+      mode: 0o600,
+      backup: true
+    )
+
     state
   end
 end

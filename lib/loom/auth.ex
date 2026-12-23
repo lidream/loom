@@ -535,22 +535,29 @@ defmodule Loom.Auth do
   @login_keys ~w(id name method ip created_at last_seen_at)a
 
   defp load(path) do
-    with {:ok, body} <- File.read(path),
-         {:ok, %{} = data} <- Jason.decode(body) do
-      %{
-        passkeys: index(data["passkeys"], @passkey_keys),
-        logins: index(data["logins"], @login_keys)
-      }
-    else
+    case Loom.AtomicFile.read_with_backup(path, fn body ->
+           with {:ok, %{} = data} <- Jason.decode(body) do
+             {:ok,
+              %{
+                passkeys: index(data["passkeys"], @passkey_keys),
+                logins: index(data["logins"], @login_keys)
+              }}
+           else
+             _ -> :error
+           end
+         end) do
+      {:ok, loaded} ->
+        loaded
+
       {:error, :enoent} ->
         %{passkeys: %{}, logins: %{}}
 
-      _ ->
-        # Not overwritten: it may hold the passkeys. Until it is fixed the
-        # password alone gets in, as before any device signed in.
-        aside = "#{path}.bad-#{System.os_time(:second)}"
-        File.rename(path, aside)
+      {:error, {:corrupt, aside}} ->
         Logger.error("Loom.Auth cannot read #{path}; moved it to #{aside}")
+        %{passkeys: %{}, logins: %{}}
+
+      {:error, reason} ->
+        Logger.error("Loom.Auth cannot read #{path}: #{inspect(reason)}")
         %{passkeys: %{}, logins: %{}}
     end
   end
@@ -569,11 +576,13 @@ defmodule Loom.Auth do
       logins: state.logins |> Map.values() |> Enum.sort_by(& &1.created_at)
     }
 
-    File.mkdir_p!(Path.dirname(state.path))
-    tmp = state.path <> ".tmp"
-    File.write!(tmp, Jason.encode_to_iodata!(body, pretty: true))
-    File.chmod!(tmp, 0o600)
-    File.rename!(tmp, state.path)
+    Loom.AtomicFile.write!(
+      state.path,
+      Jason.encode_to_iodata!(body, pretty: true),
+      mode: 0o600,
+      backup: true
+    )
+
     state
   end
 end

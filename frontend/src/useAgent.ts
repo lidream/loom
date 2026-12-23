@@ -172,6 +172,35 @@ export function useAgent(
     let channel: Channel | null = null
     let torn = false
     let retry: ReturnType<typeof setTimeout> | undefined
+    // Batch streaming deltas to at most one React state update per animation
+    // frame so fast token streams do not re-render on every small chunk.
+    let pendingDeltas: AgentDelta[] = []
+    let deltaFrame: number | ReturnType<typeof setTimeout> | null = null
+
+    const cancelDeltaFrame = () => {
+      if (deltaFrame === null) return
+      if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(deltaFrame as number)
+      else clearTimeout(deltaFrame as ReturnType<typeof setTimeout>)
+      deltaFrame = null
+    }
+
+    const flushDeltas = () => {
+      cancelDeltaFrame()
+      if (pendingDeltas.length === 0) return
+      const batch = pendingDeltas
+      pendingDeltas = []
+      setTranscript((t) => batch.reduce(applyDelta, t))
+    }
+
+    const scheduleDeltas = () => {
+      if (deltaFrame !== null) return
+      if (typeof requestAnimationFrame === "function") {
+        deltaFrame = requestAnimationFrame(flushDeltas)
+      } else {
+        deltaFrame = setTimeout(flushDeltas, 16)
+      }
+    }
+
     const wait = () =>
       whenCreated(sessionId).then(
         () => {
@@ -200,6 +229,9 @@ export function useAgent(
 
       channel.on("event", (event: AgentEvent) => {
         if (!current()) return
+        // Drain any buffered deltas first so an authoritative event always
+        // supersedes deltas that arrived before it.
+        flushDeltas()
         const fresh = event.seq > lastSeqRef.current
         lastSeqRef.current = Math.max(lastSeqRef.current, event.seq)
         setTranscript((t) => applyEvent(t, event))
@@ -208,7 +240,8 @@ export function useAgent(
 
       channel.on("delta", (delta: AgentDelta) => {
         if (!current()) return
-        setTranscript((t) => applyDelta(t, delta))
+        pendingDeltas.push(delta)
+        scheduleDeltas()
       })
 
       channel.on("draft", ({ text }: { text: string }) => {
@@ -224,6 +257,10 @@ export function useAgent(
             channel.leave()
             return
           }
+          // Snapshots discard streaming placeholders anyway; drop queued deltas
+          // from before the join so they are not applied after it.
+          cancelDeltaFrame()
+          pendingDeltas = []
           // Behind what we hold: not a gap but a different history (the session
           // was replaced under the same id). The cache is no use; start over.
           if (snapshot.last_seq < lastSeqRef.current) {
@@ -271,6 +308,8 @@ export function useAgent(
     return () => {
       torn = true
       clearTimeout(retry)
+      cancelDeltaFrame()
+      pendingDeltas = []
       if (!channel) return
       // phoenix.js silently *skips* the leave push when the channel has not
       // finished joining — it fakes a local "ok" and closes its own copy — so

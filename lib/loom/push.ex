@@ -282,26 +282,37 @@ defmodule Loom.Push do
   end
 
   defp load(path) do
-    with {:ok, body} <- File.read(path),
-         {:ok, %{"public" => public, "private" => private} = data} <- Jason.decode(body) do
-      keys = %{public: WebPush.decode!(public), private: WebPush.decode!(private)}
+    case Loom.AtomicFile.read_with_backup(path, fn body ->
+           try do
+             with {:ok, %{"public" => public, "private" => private} = data} <- Jason.decode(body) do
+               keys = %{public: WebPush.decode!(public), private: WebPush.decode!(private)}
 
-      subs =
-        for sub <- data["subscriptions"] || [], is_binary(sub["endpoint"]), into: %{} do
-          {sub["endpoint"],
-           Map.new(~w(endpoint p256dh auth origin created_at)a, &{&1, sub[to_string(&1)]})}
-        end
+               subs =
+                 for sub <- data["subscriptions"] || [], is_binary(sub["endpoint"]), into: %{} do
+                   {sub["endpoint"],
+                    Map.new(~w(endpoint p256dh auth origin created_at)a, &{&1, sub[to_string(&1)]})}
+                 end
 
-      {keys, subs}
-    else
+               {:ok, {keys, subs}}
+             else
+               _ -> :error
+             end
+           rescue
+             _ -> :error
+           end
+         end) do
+      {:ok, loaded} ->
+        loaded
+
       {:error, :enoent} ->
         {nil, %{}}
 
-      _ ->
-        # Aside rather than overwritten: a new key would orphan every device.
-        aside = "#{path}.bad-#{System.os_time(:second)}"
-        File.rename(path, aside)
+      {:error, {:corrupt, aside}} ->
         Logger.error("Loom.Push cannot read #{path}; moved it to #{aside}")
+        {nil, %{}}
+
+      {:error, reason} ->
+        Logger.error("Loom.Push cannot read #{path}: #{inspect(reason)}")
         {nil, %{}}
     end
   end
@@ -313,12 +324,14 @@ defmodule Loom.Push do
       subscriptions: state.subs |> Map.values() |> Enum.sort_by(& &1.created_at)
     }
 
-    File.mkdir_p!(Path.dirname(state.path))
-    tmp = state.path <> ".tmp"
-    File.write!(tmp, Jason.encode_to_iodata!(body, pretty: true))
     # The private key signs as this Loom.
-    File.chmod!(tmp, 0o600)
-    File.rename!(tmp, state.path)
+    Loom.AtomicFile.write!(
+      state.path,
+      Jason.encode_to_iodata!(body, pretty: true),
+      mode: 0o600,
+      backup: true
+    )
+
     state
   end
 

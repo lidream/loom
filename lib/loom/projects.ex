@@ -297,20 +297,28 @@ defmodule Loom.Projects do
   # ── Persistence ───────────────────────────────────────────────────────────
 
   defp load(path) do
-    with {:ok, body} <- File.read(path),
-         {:ok, %{"projects" => projects}} when is_list(projects) <- Jason.decode(body) do
-      for p <- projects, is_map(p), is_binary(p["id"]) do
-        Map.new(@persisted, &{&1, p[to_string(&1)]})
-      end
-    else
+    case Loom.AtomicFile.read_with_backup(path, fn body ->
+           with {:ok, %{"projects" => projects}} when is_list(projects) <- Jason.decode(body) do
+             {:ok,
+              for p <- projects, is_map(p), is_binary(p["id"]) do
+                Map.new(@persisted, &{&1, p[to_string(&1)]})
+              end}
+           else
+             _ -> :error
+           end
+         end) do
+      {:ok, projects} ->
+        projects
+
       {:error, :enoent} ->
         []
 
-      _ ->
-        # Moved aside rather than overwritten by the next save, like cron.json.
-        aside = "#{path}.bad-#{System.os_time(:second)}"
-        File.rename(path, aside)
+      {:error, {:corrupt, aside}} ->
         Logger.error("Loom.Projects cannot read #{path}; moved it to #{aside}")
+        []
+
+      {:error, reason} ->
+        Logger.error("Loom.Projects cannot read #{path}: #{inspect(reason)}")
         []
     end
   end
@@ -322,10 +330,12 @@ defmodule Loom.Projects do
       |> Enum.sort_by(& &1.created_at)
       |> Enum.map(&Map.take(&1, @persisted))
 
-    File.mkdir_p!(Path.dirname(state.path))
-    tmp = state.path <> ".tmp"
-    File.write!(tmp, Jason.encode_to_iodata!(%{projects: projects}, pretty: true))
-    File.rename!(tmp, state.path)
+    Loom.AtomicFile.write!(
+      state.path,
+      Jason.encode_to_iodata!(%{projects: projects}, pretty: true),
+      backup: true
+    )
+
     state
   end
 end

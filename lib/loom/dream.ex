@@ -638,19 +638,26 @@ defmodule Loom.Dream do
   end
 
   defp load(path) do
-    with {:ok, body} <- File.read(path),
-         {:ok, %{} = raw} <- Jason.decode(body) do
-      %{
-        scopes: if(is_map(raw["scopes"]), do: raw["scopes"], else: %{}),
-        window: valid_window(raw["window"]),
-        utc_offset:
-          if(is_integer(raw["utc_offset"]), do: raw["utc_offset"], else: @default_offset)
-      }
-    else
+    case Loom.AtomicFile.read_with_backup(path, fn body ->
+           with {:ok, %{} = raw} <- Jason.decode(body) do
+             {:ok,
+              %{
+                scopes: if(is_map(raw["scopes"]), do: raw["scopes"], else: %{}),
+                window: valid_window(raw["window"]),
+                utc_offset:
+                  if(is_integer(raw["utc_offset"]), do: raw["utc_offset"], else: @default_offset)
+              }}
+           else
+             _ -> :error
+           end
+         end) do
+      {:ok, loaded} ->
+        loaded
+
       {:error, :enoent} ->
         fresh()
 
-      other ->
+      {:error, other} ->
         Logger.error("Loom.Dream cannot read #{path} (#{inspect(other)}); starting over")
         fresh()
     end
@@ -662,11 +669,14 @@ defmodule Loom.Dream do
   defp valid_window(_other), do: @default_window
 
   defp save(state) do
-    File.mkdir_p!(Path.dirname(state.path))
-    tmp = state.path <> ".tmp"
     body = Map.take(state, [:scopes, :window, :utc_offset])
-    File.write!(tmp, Jason.encode_to_iodata!(body, pretty: true))
-    File.rename!(tmp, state.path)
+
+    Loom.AtomicFile.write!(
+      state.path,
+      Jason.encode_to_iodata!(body, pretty: true),
+      backup: true
+    )
+
     state
   end
 

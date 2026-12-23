@@ -158,14 +158,37 @@ defmodule Loom.Backends.Usage do
         dir = Path.join(System.tmp_dir!(), "loom-usage")
         File.mkdir_p!(dir)
 
-        case System.cmd("timeout", ["#{@timeout_s}", exe | args],
+        case run_with_timeout(exe, args, dir) do
+          {out, 0} -> {:ok, out}
+          :timeout -> {:error, "timed out"}
+          {out, _} -> {:error, first_line(out)}
+        end
+    end
+  end
+
+  defp run_with_timeout(exe, args, dir) do
+    env = Loom.ChildEnv.cmd_env()
+
+    case System.find_executable("timeout") do
+      nil ->
+        task =
+          Task.async(fn ->
+            System.cmd(exe, args, cd: dir, env: env, stderr_to_stdout: true)
+          end)
+
+        case Task.yield(task, @timeout_s * 1000) || Task.shutdown(task, :brutal_kill) do
+          {:ok, result} -> result
+          _ -> :timeout
+        end
+
+      timeout ->
+        case System.cmd(timeout, ["#{@timeout_s}", exe | args],
                cd: dir,
-               env: Loom.ChildEnv.cmd_env(),
+               env: env,
                stderr_to_stdout: true
              ) do
-          {out, 0} -> {:ok, out}
-          {_, 124} -> {:error, "timed out"}
-          {out, _} -> {:error, first_line(out)}
+          {_, 124} -> :timeout
+          result -> result
         end
     end
   end

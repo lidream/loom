@@ -390,6 +390,8 @@ export type TimelineItem =
       kind: "tool"
       name: string
       input: Record<string, unknown>
+      // Key used to attach live `tool_output` streams before `tool_result`.
+      blockId?: string
       // Output streaming out while it runs. Replaced by `result` when the tool
       // finishes — the stream is for liveness, the result is the truth.
       streamed: string
@@ -422,20 +424,19 @@ export type TimelineItem =
     }
 
 /**
- * Flatten the transcript into what gets rendered.
+ * Flatten only the persisted events of a transcript.
  *
- * Events come first in `seq` order, then the still-streaming placeholders, then
- * our own unacknowledged messages. That order is right because the server emits
- * a response's events only after the whole response is assembled — so every
- * delta currently in flight belongs after everything already evented.
+ * Kept separate from streaming/pending items so `Chat` can memoise historical
+ * items on `transcript.events` alone and keep exact object references stable
+ * while tokens stream in.
  */
-export function buildTimeline(t: Transcript): TimelineItem[] {
+export function buildCommittedTimeline(events: AgentEvent[]): TimelineItem[] {
   const items: TimelineItem[] = []
   // tool_use id → index in `items`, so its result can be attached to the card
   // rather than floating as a separate bubble.
   const toolIndex = new Map<string, number>()
 
-  for (const event of t.events) {
+  for (const event of events) {
     const p = event.payload
     const key = `e${event.seq}`
 
@@ -479,7 +480,8 @@ export function buildTimeline(t: Transcript): TimelineItem[] {
           kind: "tool",
           name: String(p.name ?? "tool"),
           input: (p.input as Record<string, unknown>) ?? {},
-          streamed: streamFor(t, String(p.block_id ?? p.id)),
+          blockId: String(p.block_id ?? p.id),
+          streamed: "",
           result: null,
         })
         break
@@ -628,18 +630,56 @@ export function buildTimeline(t: Transcript): TimelineItem[] {
     }
   }
 
-  for (const block of t.streaming) {
+  return items
+}
+
+/**
+ * Layer live streaming blocks, active tool output streams and optimistic
+ * pending bubbles onto an already-built committed timeline.
+ */
+export function appendLiveTimeline(
+  committed: TimelineItem[],
+  live: Pick<Transcript, "streaming" | "toolStreams" | "pending">,
+): TimelineItem[] {
+  if (live.toolStreams.length === 0 && live.streaming.length === 0 && live.pending.length === 0) {
+    return committed
+  }
+
+  let items = committed
+  if (live.toolStreams.length > 0) {
+    let copied = false
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i]
+      if (item.kind === "tool" && item.result === null && item.blockId) {
+        const streamed = streamFrom(live.toolStreams, item.blockId)
+        if (streamed !== item.streamed) {
+          if (!copied) {
+            items = items.slice()
+            copied = true
+          }
+          items[i] = { ...item, streamed }
+        }
+      }
+    }
+  }
+
+  if (live.streaming.length === 0 && live.pending.length === 0) return items
+
+  const out = items === committed ? committed.slice() : items
+
+  for (const block of live.streaming) {
     if (block.kind === "tool_use") {
-      items.push({
+      out.push({
         key: `s${block.blockId}`,
         kind: "tool",
         name: block.name ?? "tool",
         input: {},
-        streamed: streamFor(t, block.blockId),
+        blockId: block.blockId,
+        streamed: streamFrom(live.toolStreams, block.blockId),
         result: null,
       })
     } else {
-      items.push({
+      out.push({
         key: `s${block.blockId}`,
         kind: block.kind === "thinking" ? "thinking" : "assistant",
         text: block.kind === "thinking" ? block.text : splitReplies(block.text).text,
@@ -648,8 +688,8 @@ export function buildTimeline(t: Transcript): TimelineItem[] {
     }
   }
 
-  for (const p of t.pending) {
-    items.push({
+  for (const p of live.pending) {
+    out.push({
       key: `p${p.clientMsgId}`,
       kind: "user",
       text: p.text,
@@ -663,7 +703,19 @@ export function buildTimeline(t: Transcript): TimelineItem[] {
     })
   }
 
-  return items
+  return out
+}
+
+/**
+ * Flatten the transcript into what gets rendered.
+ *
+ * Events come first in `seq` order, then the still-streaming placeholders, then
+ * our own unacknowledged messages. That order is right because the server emits
+ * a response's events only after the whole response is assembled — so every
+ * delta currently in flight belongs after everything already evented.
+ */
+export function buildTimeline(t: Transcript): TimelineItem[] {
+  return appendLiveTimeline(buildCommittedTimeline(t.events), t)
 }
 
 const REPLIES_MARK = "<!-- loom:replies"
@@ -811,8 +863,8 @@ export function foldFinished(items: TimelineItem[], busy: boolean): TimelineItem
   return out
 }
 
-function streamFor(t: Transcript, blockId: string): string {
-  return t.toolStreams.find((s) => s.blockId === blockId)?.text ?? ""
+function streamFrom(toolStreams: ToolStream[], blockId: string): string {
+  return toolStreams.find((s) => s.blockId === blockId)?.text ?? ""
 }
 
 // 15723 → "16K", 1257 → "1.3K": one decimal only where it carries anything.
