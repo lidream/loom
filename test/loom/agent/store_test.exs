@@ -84,4 +84,27 @@ defmodule Loom.Agent.StoreTest do
     assert Store.migrate_legacy() == :ok
     assert File.stat!(Path.join(Store.session_dir(id), "meta.json")).mtime == stat.mtime
   end
+
+  test "read_events reads only the tail across chunk boundaries and skips torn lines", %{id: id} do
+    {:ok, logs} = Store.open_logs(id)
+    pad = String.duplicate("x", 1_500)
+
+    # Write > 150 KB so reverse reading spans multiple 64 KB chunks.
+    for seq <- 1..120 do
+      Store.append_event(logs, %{
+        seq: seq,
+        at: seq * 1000,
+        kind: :assistant_text,
+        payload: %{text: "msg-#{seq}-#{pad}"}
+      })
+    end
+
+    # Append a torn trailing line from a simulated crash mid-write.
+    File.write!(Store.events_path(id), ~s({"seq":121,"kind":"user"), [:append])
+
+    events = Store.read_events(id, 5)
+    assert Enum.map(events, & &1.seq) == [120, 119, 118, 117, 116]
+    assert hd(events).kind == :assistant_text
+    assert String.starts_with?(hd(events).payload.text, "msg-120-")
+  end
 end

@@ -1790,14 +1790,22 @@ defmodule Loom.Employees do
   end
 
   defp load(path) do
-    with {:ok, body} <- File.read(path),
-         {:ok, %{"employees" => list} = all} when is_list(list) <- Jason.decode(body) do
-      {Map.new(list, fn e -> {e["id"], upgrade(Map.merge(@defaults, e))} end), all["boss"] || []}
-    else
+    case Loom.AtomicFile.read_with_backup(path, fn body ->
+           with {:ok, %{"employees" => list} = all} when is_list(list) <- Jason.decode(body) do
+             {:ok,
+              {Map.new(list, fn e -> {e["id"], upgrade(Map.merge(@defaults, e))} end),
+               all["boss"] || []}}
+           else
+             _ -> :error
+           end
+         end) do
+      {:ok, loaded} ->
+        loaded
+
       {:error, :enoent} ->
         {%{}, []}
 
-      other ->
+      {:error, other} ->
         Logger.error("Loom.Employees cannot read #{path} (#{inspect(other)}); starting over")
         {%{}, []}
     end
@@ -1813,11 +1821,14 @@ defmodule Loom.Employees do
   defp upgrade(e), do: e
 
   defp save(state) do
-    File.mkdir_p!(Path.dirname(state.path))
-    tmp = state.path <> ".tmp"
     list = state.employees |> Map.values() |> Enum.sort_by(& &1["created_at"])
-    File.write!(tmp, Jason.encode_to_iodata!(%{employees: list, boss: state.boss}, pretty: true))
-    File.rename!(tmp, state.path)
+
+    Loom.AtomicFile.write!(
+      state.path,
+      Jason.encode_to_iodata!(%{employees: list, boss: state.boss}, pretty: true),
+      backup: true
+    )
+
     state
   end
 

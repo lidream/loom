@@ -629,14 +629,37 @@ defmodule Loom.Agent.Session do
     end
   end
 
+  # Minimum gap between checkpoints when only transient deltas arrived.
+  @checkpoint_interval_ms 500
+
   # After anything that changed the handle: what `adopt/1` would resume from.
   defp checkpoint(%{handle: handle} = state) when handle != nil do
-    if Backend.detachable?(state.backend),
-      do: %{state | handle: Backend.impl(state.backend).checkpoint(handle)},
-      else: state
+    if Backend.detachable?(state.backend) do
+      %{
+        state
+        | handle: Backend.impl(state.backend).checkpoint(handle),
+          last_checkpoint_ms: System.monotonic_time(:millisecond)
+      }
+    else
+      state
+    end
   end
 
   defp checkpoint(state), do: state
+
+  defp maybe_checkpoint(state, []), do: state
+
+  defp maybe_checkpoint(state, out) do
+    has_event? = Enum.any?(out, &match?({:event, _, _}, &1))
+    now = System.monotonic_time(:millisecond)
+
+    if has_event? or state.last_checkpoint_ms == nil or
+         now - state.last_checkpoint_ms >= @checkpoint_interval_ms do
+      checkpoint(state)
+    else
+      state
+    end
+  end
 
   defp restore_status("interrupted"), do: :interrupted
   defp restore_status(_other), do: :idle
@@ -733,7 +756,9 @@ defmodule Loom.Agent.Session do
       # A reload arrived mid-turn: let the backend go as soon as the turn ends.
       reload_after_turn: false,
       # The output directory as of the last turn's end. See `Loom.Agent.Output`.
-      outputs: %{}
+      outputs: %{},
+      # Monotonic timestamp of the last `Proc.checkpoint`, for delta throttling.
+      last_checkpoint_ms: nil
     }
   end
 
@@ -1269,9 +1294,11 @@ defmodule Loom.Agent.Session do
   def handle_info(message, state) do
     case Backend.impl(state.backend).decode(state.handle, message) do
       {:ok, handle, out} ->
-        # Saved only once every event it produced is on disk: a node killed
-        # in between then reads that output again rather than losing it.
-        {:noreply, checkpoint(consume(%{state | handle: handle}, out))}
+        # Saved immediately when any persisted event is written (so adopt never
+        # duplicates an event), and throttled during pure delta streaming to
+        # avoid rewriting `proc/state` 20 times/sec.
+        state = consume(%{state | handle: handle}, out)
+        {:noreply, maybe_checkpoint(state, out)}
 
       :ignore ->
         Logger.debug("Loom.Agent.Session #{state.id} ignoring #{inspect(message)}")

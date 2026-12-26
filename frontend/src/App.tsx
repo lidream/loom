@@ -11,24 +11,23 @@ import { KeyHelp, useGlobalKey, useKeys, WhichKey, type Keymap } from "./keys"
 import { Login } from "./Login"
 import { usePush, useVisible } from "./push"
 import { ProjectDialog } from "./Projects"
-import { SettingsDialog } from "./Settings"
 import { SignInRequest } from "./SignIn"
 import { useSettings } from "./settings"
 import { BACKENDS, refreshBackends, useBackends } from "./backends"
-import { Tasks } from "./Tasks"
 import { AppPage, appNext } from "./Apps"
 import { focused, isOpen, PROJECTS_SECTION, Sidebar, sidebarGroups, sidebarOrder } from "./Sidebar"
 import { ProjectPage, type ProjectTab } from "./ProjectPage"
 import { isDream, scopeOf, Sleep, type SleepTab } from "./Sleep"
 import { EmployeePage, HireDialog, isEmployeeSession, type EmployeeTab } from "./Employees"
-import { Terminal } from "./Terminal"
 import { TerminalPick } from "./TerminalPick"
 import type { DesktopTarget } from "./Browser"
 import { serveCreds } from "./popOut"
-// noVNC is only for the browser pane, so it loads when that is first opened.
+// Heavy panes and secondary dialogs load on first open so mobile startup stays light.
 const Browser = lazy(() => import("./Browser").then((m) => ({ default: m.Browser })))
-// A device's screen as H.264: its own code, without noVNC.
 const Screen = lazy(() => import("./Screen").then((m) => ({ default: m.Screen })))
+const Terminal = lazy(() => import("./Terminal").then((m) => ({ default: m.Terminal })))
+const SettingsDialog = lazy(() => import("./Settings.tsx").then((m) => ({ default: m.SettingsDialog })))
+const Tasks = lazy(() => import("./Tasks").then((m) => ({ default: m.Tasks })))
 import { lastActive, useLobby } from "./useLobby"
 import { useNarrow } from "./useNarrow"
 import { useSwipe } from "./useSwipe"
@@ -1018,11 +1017,13 @@ function App() {
               onToggleSidebar={() => (narrow ? setDrawerOpen(true) : setSidebarOpen(true))}
             />
           ) : view === "tasks" ? (
-            <Tasks
-              showSidebarButton={narrow || !sidebarOpen}
-              onToggleSidebar={() => (narrow ? setDrawerOpen(true) : setSidebarOpen(true))}
-              onOpenSession={select}
-            />
+            <Suspense fallback={null}>
+              <Tasks
+                showSidebarButton={narrow || !sidebarOpen}
+                onToggleSidebar={() => (narrow ? setDrawerOpen(true) : setSidebarOpen(true))}
+                onOpenSession={select}
+              />
+            </Suspense>
           ) : active && chatProps && activeEmployee ? (
             <EmployeePage
               key={activeEmployee.id}
@@ -1213,7 +1214,9 @@ function App() {
                   </span>
                 </div>
                 <div className="pane-body">
-                  <Terminal sessionId={id} active={terminalOpen} />
+                  <Suspense fallback={null}>
+                    <Terminal sessionId={id} active={terminalOpen} />
+                  </Suspense>
                 </div>
               </div>
             ))}
@@ -1301,21 +1304,23 @@ function App() {
         />
       )}
       {settingsOpen && (
-        <SettingsDialog
-          settings={settings}
-          onChange={changeSettings}
-          onClose={() => setSettingsOpen(false)}
-          archived={archived}
-          projects={projects}
-          onOpen={(id) => {
-            setSettingsOpen(false)
-            select(id)
-          }}
-          onUnarchive={(id) => change(id, { archived: false })}
-          incognito={incognito}
-          onKeep={setKeeping}
-          onDelete={remove}
-        />
+        <Suspense fallback={null}>
+          <SettingsDialog
+            settings={settings}
+            onChange={changeSettings}
+            onClose={() => setSettingsOpen(false)}
+            archived={archived}
+            projects={projects}
+            onOpen={(id) => {
+              setSettingsOpen(false)
+              select(id)
+            }}
+            onUnarchive={(id) => change(id, { archived: false })}
+            incognito={incognito}
+            onKeep={setKeeping}
+            onDelete={remove}
+          />
+        </Suspense>
       )}
       {oops && (
         <div className="app-oops" role="alert" onClick={() => setOops(null)}>

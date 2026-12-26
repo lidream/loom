@@ -393,8 +393,14 @@ defmodule Loom.Agent.Backend.Kiro do
   end
 
   defp write(handle, message) do
-    if handle.proc, do: Proc.write(handle.proc, Jsonl.line(message))
-    handle
+    case handle.proc do
+      nil ->
+        handle
+
+      proc ->
+        Proc.write(proc, Jsonl.line(message))
+        %{handle | proc: Proc.wake(proc)}
+    end
   end
 
   # `/compact` typed as text would just be read: it is the engine's own call,

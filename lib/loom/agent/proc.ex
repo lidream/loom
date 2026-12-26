@@ -37,12 +37,16 @@ defmodule Loom.Agent.Proc do
 
   alias Loom.Agent.Store
 
-  defstruct [:dir, :pid, :in, :out, :ref, offset: 0]
+  defstruct [:dir, :pid, :in, :out, :ref, :timer, offset: 0, idle_polls: 0]
 
   @type t :: %__MODULE__{}
 
-  # Fast enough that streamed text reads as streaming.
+  # Fast enough that streamed text reads as streaming; backs off when idle so
+  # warm processes sitting between turns do not burn CPU/syscalls at 20 Hz.
   @poll_ms 50
+  @poll_warm_ms 150
+  @poll_slow_ms 500
+  @poll_idle_ms 2_000
 
   # Recognises our own `sh` in `/proc/<pid>/cmdline` — a pid alone may have
   # been reused by the time a node comes back.
@@ -73,12 +77,25 @@ defmodule Loom.Agent.Proc do
          :ok <- File.write(Path.join(dir, "out"), ""),
          # Who is asking, for what the agent runs to tell Loom: `loom-notice`.
          :ok <-
-           run("setsid", ["-f", "sh", "-c", @script, @marker, dir, exe | args], cwd, [
+           spawn_detached(dir, exe, args, cwd, [
              {"LOOM_SESSION_ID", session_id},
              {"LOOM_CLI", Loom.Nodes.cli_path()}
            ]),
          {:ok, pid} <- await_pid(dir, 200) do
       open(dir, pid, 0)
+    end
+  end
+
+  defp spawn_detached(dir, exe, args, cwd, env) do
+    if System.find_executable("setsid") do
+      run("setsid", ["-f", "sh", "-c", @script, @marker, dir, exe | args], cwd, env)
+    else
+      # macOS and BSDs lack GNU `setsid -f`; detach via a backgrounded subshell
+      # with stdio closed so the child survives even if the parent exits.
+      wrapper =
+        ~s(script=$1; marker=$2; dir=$3; shift 3; nohup sh -c "$script" "$marker" "$dir" "$@" </dev/null >/dev/null 2>&1 &)
+
+      run("sh", ["-c", wrapper, "_", @script, @marker, dir, exe | args], cwd, env)
     end
   end
 
@@ -110,8 +127,19 @@ defmodule Loom.Agent.Proc do
          {:ok, out} <- :file.open(Path.join(dir, "out"), [:read, :raw, :binary]),
          {:ok, _} <- :file.position(out, offset) do
       ref = make_ref()
-      Process.send_after(self(), {:loom_proc, ref}, @poll_ms)
-      {:ok, %__MODULE__{dir: dir, pid: pid, in: input, out: out, ref: ref, offset: offset}}
+      timer = Process.send_after(self(), {:loom_proc, ref}, @poll_ms)
+
+      {:ok,
+       %__MODULE__{
+         dir: dir,
+         pid: pid,
+         in: input,
+         out: out,
+         ref: ref,
+         timer: timer,
+         offset: offset,
+         idle_polls: 0
+       }}
     end
   end
 
@@ -124,20 +152,32 @@ defmodule Loom.Agent.Proc do
   end
 
   @doc """
+  Reset polling backoff to active speed right away (e.g. right after writing a
+  new prompt or control message to a warm idle process).
+  """
+  def wake(%__MODULE__{} = proc) do
+    proc = cancel_timer(proc)
+    timer = Process.send_after(self(), {:loom_proc, proc.ref}, @poll_ms)
+    %{proc | timer: timer, idle_polls: 0}
+  end
+
+  @doc """
   One poll: whatever the process wrote since the last, and whether it is
   still there. An exit is reported only once its output has been drained.
   The next poll is scheduled unless it has exited.
   """
   @spec poll(t) :: {binary(), t, :alive | {:exited, integer() | nil}}
   def poll(proc) do
+    proc = cancel_timer(proc)
     # Liveness first: whatever a process wrote before it died is then
     # certain to be in this read.
     alive? = alive?(proc)
     data = read_all(proc.out, [])
-    proc = %{proc | offset: proc.offset + byte_size(data)}
+    idle_polls = if data == "", do: proc.idle_polls + 1, else: 0
+    proc = %{proc | offset: proc.offset + byte_size(data), idle_polls: idle_polls}
 
     if alive? or data != "" do
-      schedule(proc)
+      proc = schedule(proc)
       {data, proc, :alive}
     else
       # Nothing left to adopt.
@@ -147,7 +187,24 @@ defmodule Loom.Agent.Proc do
     end
   end
 
-  defp schedule(proc), do: Process.send_after(self(), {:loom_proc, proc.ref}, @poll_ms)
+  defp schedule(proc) do
+    delay = poll_interval(proc.idle_polls)
+    %{proc | timer: Process.send_after(self(), {:loom_proc, proc.ref}, delay)}
+  end
+
+  # Active streaming stays at 50 ms (~2 s grace for TTFT/tool calls), then
+  # backs off smoothly down to 2 s while a warm process sits idle.
+  defp poll_interval(idle) when idle <= 40, do: @poll_ms
+  defp poll_interval(idle) when idle <= 60, do: @poll_warm_ms
+  defp poll_interval(idle) when idle <= 80, do: @poll_slow_ms
+  defp poll_interval(_idle), do: @poll_idle_ms
+
+  defp cancel_timer(%{timer: nil} = proc), do: proc
+
+  defp cancel_timer(%{timer: timer} = proc) do
+    Process.cancel_timer(timer)
+    %{proc | timer: nil}
+  end
 
   defp read_all(out, acc) do
     case :file.read(out, 1_048_576) do
@@ -163,26 +220,31 @@ defmodule Loom.Agent.Proc do
   """
   def checkpoint(%__MODULE__{dir: dir, offset: offset}, state) do
     path = Path.join(dir, "state")
-    tmp = path <> ".tmp"
-
-    with :ok <- File.write(tmp, :erlang.term_to_binary(%{offset: offset, state: state})) do
-      File.rename(tmp, path)
-    end
+    Loom.AtomicFile.write(path, :erlang.term_to_binary(%{offset: offset, state: state}))
   end
 
   @doc """
   Whether our process is still running.
 
-  Only a missing `/proc/<pid>` means it is gone. Any other read error (`:emfile`
-  when the node is out of descriptors) says nothing about the process, and
-  calling it dead orphaned live agents: the turn was reported failed while the
-  process ran on with no one reading it.
+  On Linux, only a missing `/proc/<pid>` means it is gone. Any other read error
+  (`:emfile` when the node is out of descriptors) says nothing about the
+  process, and calling it dead orphaned live agents: the turn was reported
+  failed while the process ran on with no one reading it.
+
+  On non-Linux Unix (macOS), falls back to `ps -o args= -p <pid>`.
   """
   def alive?(%__MODULE__{dir: dir, pid: pid}) do
-    case File.read("/proc/#{pid}/cmdline") do
-      {:ok, cmdline} -> String.contains?(cmdline, @marker) and String.contains?(cmdline, dir)
-      {:error, reason} when reason in [:enoent, :esrch] -> false
-      {:error, _unknown} -> true
+    if :os.type() == {:unix, :linux} do
+      case File.read("/proc/#{pid}/cmdline") do
+        {:ok, cmdline} -> String.contains?(cmdline, @marker) and String.contains?(cmdline, dir)
+        {:error, reason} when reason in [:enoent, :esrch] -> false
+        {:error, _unknown} -> true
+      end
+    else
+      case System.cmd("ps", ["-o", "args=", "-p", Integer.to_string(pid)], stderr_to_stdout: true) do
+        {cmdline, 0} -> String.contains?(cmdline, @marker) and String.contains?(cmdline, dir)
+        _ -> false
+      end
     end
   end
 
@@ -196,7 +258,8 @@ defmodule Loom.Agent.Proc do
   end
 
   @doc "Let go of the process and leave it running: the node is going away."
-  def close(%__MODULE__{in: input, out: out}) do
+  def close(%__MODULE__{in: input, out: out} = proc) do
+    cancel_timer(proc)
     :file.close(input)
     :file.close(out)
     :ok

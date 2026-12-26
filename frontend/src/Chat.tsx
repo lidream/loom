@@ -31,7 +31,9 @@ import {
 import {
   createContext,
   Fragment,
+  lazy,
   memo,
+  Suspense,
   useCallback,
   useContext,
   useEffect,
@@ -44,14 +46,16 @@ import {
 } from "react"
 import { ReloadDialog, usePullReload } from "./PullReload"
 import { Grabber } from "./Switcher"
-import { MeetingBar, MeetingDialog, useMeeting } from "./Meeting"
+import { MeetingBar, MeetingDialog, useMeeting } from "./Meeting.tsx"
 import { openMeeting, stopMeeting } from "./meeting"
 import { createPortal } from "react-dom"
 import { EffortButton } from "./Effort"
 import { ModelList, modelLabel } from "./Model"
 import { Card as NoticeCard } from "./Notices"
 import {
+  appendLiveTimeline,
   applySnapshot,
+  buildCommittedTimeline,
   buildTimeline,
   currentReplies,
   emptyTranscript,
@@ -65,14 +69,14 @@ import {
 } from "./agent"
 import { getSocket } from "./socket"
 import { itemForAttachment, itemForOutput, itemForPath, type CanvasItem } from "./canvasItems"
-import { inCall, VoiceButton, VoiceCall, VoiceHello } from "./Voice"
+import { inCall, VoiceButton, VoiceCall, VoiceHello } from "./Voice.tsx"
 import { useVoice } from "./voice"
 import { BackendIcon } from "./BackendIcon"
 import { useOffered } from "./backends"
 import { formatBytes } from "./format"
 import { isComposing } from "./ime"
 import { Markdown, MessageCopy, OutputLink } from "./markdown"
-import { ShareView } from "./Share"
+const ShareView = lazy(() => import("./Share").then((m) => ({ default: m.ShareView })))
 import { useNarrow } from "./useNarrow"
 import { useAgent } from "./useAgent"
 import { useDraft } from "./useDraft"
@@ -227,10 +231,18 @@ export function Chat({
     sentSeqRef.current = replySeq
     onSeen(replySeq)
   }, [onSeen, reading, pageVisible, atEnd, replySeq, seenSeq])
+  // Historical events change only when a new authoritative event lands;
+  // memoising them separately keeps their item references stable while tokens
+  // stream, so `Item`'s memo settles on `===` instead of deep-comparing.
+  const { events, streaming, toolStreams, pending } = transcript
+  const committedItems = useMemo(() => buildCommittedTimeline(events), [events])
   // Kept while the transcript is: the timeline follows the end whenever the
   // items change, so a fresh array on every render (the app's keys re-render
   // it) would pull it back down just after `gg` or `k` scrolled it up.
-  const items = useMemo(() => foldFinished(buildTimeline(transcript), busy), [transcript, busy])
+  const items = useMemo(
+    () => foldFinished(appendLiveTimeline(committedItems, { streaming, toolStreams, pending }), busy),
+    [committedItems, streaming, toolStreams, pending, busy],
+  )
   const replies = useMemo(() => (busy ? null : currentReplies(items)), [items, busy])
   const [draft, setDraft] = useDraft(session.id, remoteDraft)
   const narrow = useNarrow()
@@ -469,12 +481,14 @@ export function Chat({
         </Unsent.Provider>
 
         {sharing && (
-          <ShareView
-            items={items}
-            sessionId={session.id}
-            title={session.title ?? "Loom"}
-            onClose={() => setSharing(false)}
-          />
+          <Suspense fallback={null}>
+            <ShareView
+              items={items}
+              sessionId={session.id}
+              title={session.title ?? "Loom"}
+              onClose={() => setSharing(false)}
+            />
+          </Suspense>
         )}
 
         <div className="dock" ref={dockRef} hidden={sharing}>
@@ -1324,7 +1338,7 @@ function ItemView({ item, sessionId, onAnswer, nested }: ItemProps) {
       // and the user's own words are shown verbatim — see `markdown.tsx`.
       return (
         <div className={"bubble assistant" + (item.streaming ? " live" : "")}>
-          <Markdown text={item.text} />
+          <Markdown text={item.text} streaming={item.streaming} />
           {!item.streaming && item.text.trim() !== "" && <MessageCopy text={item.text} />}
         </div>
       )

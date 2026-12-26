@@ -293,7 +293,15 @@ defmodule Loom.Agent.Backend.ClaudeCode do
   defp write(handle, line) do
     # A CLI that exits at once (a bad `--resume`, a missing login) is reported
     # by the poll that finds it gone; the write into its FIFO goes nowhere.
-    if handle.proc, do: Proc.write(handle.proc, line)
+    handle =
+      case handle.proc do
+        nil ->
+          handle
+
+        proc ->
+          Proc.write(proc, line)
+          %{handle | proc: Proc.wake(proc)}
+      end
 
     case handle.booting do
       nil -> handle

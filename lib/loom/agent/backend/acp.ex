@@ -373,8 +373,14 @@ defmodule Loom.Agent.Backend.Acp do
   end
 
   defp write(handle, message) do
-    if handle.proc, do: Proc.write(handle.proc, Jsonl.line(message))
-    handle
+    case handle.proc do
+      nil ->
+        handle
+
+      proc ->
+        Proc.write(proc, Jsonl.line(message))
+        %{handle | proc: Proc.wake(proc)}
+    end
   end
 
   # `/compact` and the agent's other commands are prompts that begin with a slash.

@@ -1048,34 +1048,37 @@ defmodule Loom.Notices do
   end
 
   defp load(path) do
-    with {:ok, body} <- File.read(path),
-         {:ok, %{"notices" => list} = data} when is_list(list) <- Jason.decode(body) do
-      Process.put(:notices_saved, nil)
+    case Loom.AtomicFile.read_with_backup(path, fn body ->
+           with {:ok, %{"notices" => list} = data} when is_list(list) <- Jason.decode(body) do
+             {:ok,
+              {Map.new(list, &{&1["id"], &1}), data["marks"] || %{},
+               Map.new(data["todos"] || [], &{&1["id"], &1})}}
+           else
+             _ -> :error
+           end
+         end) do
+      {:ok, loaded} ->
+        Process.put(:notices_saved, nil)
+        loaded
 
-      {Map.new(list, &{&1["id"], &1}), data["marks"] || %{},
-       Map.new(data["todos"] || [], &{&1["id"], &1})}
-    else
       {:error, :enoent} ->
         {%{}, %{}, %{}}
 
-      other ->
+      {:error, other} ->
         Logger.error("Loom.Notices cannot read #{path} (#{inspect(other)}); starting over")
         {%{}, %{}, %{}}
     end
   end
 
   defp save(state) do
-    File.mkdir_p!(Path.dirname(state.path))
-    tmp = state.path <> ".tmp"
     list = state.notices |> Map.values() |> Enum.sort_by(& &1["created_at"])
     todos = state.todos |> Map.values() |> Enum.sort_by(& &1["created_at"])
 
-    File.write!(
-      tmp,
-      Jason.encode_to_iodata!(%{notices: list, marks: state.marks, todos: todos}, pretty: true)
+    Loom.AtomicFile.write!(
+      state.path,
+      Jason.encode_to_iodata!(%{notices: list, marks: state.marks, todos: todos}, pretty: true),
+      backup: true
     )
-
-    File.rename!(tmp, state.path)
   end
 
   defp detail(v) when is_binary(v) do
